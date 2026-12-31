@@ -1,5 +1,6 @@
 import asyncio
 import random
+import time
 from urllib.parse import urljoin
 from starlette.background import BackgroundTask
 from typing import Any, AsyncGenerator, Union
@@ -14,7 +15,44 @@ from fastapi import FastAPI, HTTPException, status, Request
 from config import Config, logger, cfg_obj
 from const import CHAT_COMPLETION_ROUTE, MODELS_ROUTE
 from soph import fetch_models, get_new_api_key
+from sophteam import (
+    SophteamClient,
+    SophteamError,
+    build_prompt,
+    iter_sse,
+    make_completion,
+    make_usage,
+    new_completion_id,
+)
 from utils import fake_useragent
+
+
+sophteam_client: SophteamClient | None = None
+
+
+def get_sophteam_client() -> SophteamClient:
+    """懒加载 sophteam 客户端单例"""
+    global sophteam_client
+    if sophteam_client is None:
+        sophteam_client = SophteamClient(cfg_obj.sophteam)
+    return sophteam_client
+
+
+def openai_error(
+    message: str, status_code: int, code: str = "api_error", error_type: str = "api_error"
+) -> JSONResponse:
+    """OpenAI 风格的错误响应"""
+    return JSONResponse(
+        status_code=status_code,
+        content={
+            "error": {
+                "message": message,
+                "type": error_type,
+                "param": None,
+                "code": code,
+            }
+        },
+    )
 
 
 @asynccontextmanager
@@ -22,11 +60,17 @@ async def lifespan(app: FastAPI):
     # 启动事件
     await forwarder.build_client()
     logger.info("SophNet forwarding launched")
+    if cfg_obj.sophteam.enabled:
+        client = get_sophteam_client()
+        await client._ensure_session()
+        logger.info("Sophteam mode enabled: /v1/chat/completions uses sophteam internal agents")
 
     yield  # 应用运行
 
     # 关闭事件
     await forwarder.close()
+    if sophteam_client is not None:
+        await sophteam_client.close()
     logger.info("SophNet forwarding closed")
 
 
@@ -353,6 +397,9 @@ class ChatForwarder:
         request_id = random.randint(1, 1000000)
         logger.info(f"Req from {client_ip}, ID: {request_id}")
 
+        if self.cfg.sophteam.enabled:
+            return await self.sophteam_chat(request, request_id)
+
         original_data = await request.body()
         data: bytes | None = None  # Declare data here to be used in loop
 
@@ -533,6 +580,77 @@ class ChatForwarder:
 
         return final_response_to_send # type: ignore
 
+    async def sophteam_chat(self, request: Request, request_id: int):
+        """Sophteam 模式：把 OpenAI 请求转成 sophteam 内部消息，等 agent 回复后包装回 OpenAI 格式"""
+        try:
+            payload = orjson.loads(await request.body())
+        except orjson.JSONDecodeError:
+            return openai_error("请求体不是合法的 JSON", 400, "invalid_request_error", "invalid_request_error")
+        if not isinstance(payload, dict):
+            return openai_error("请求体必须是 JSON 对象", 400, "invalid_request_error", "invalid_request_error")
+
+        model = payload.get("model") or self.cfg.sophteam.default_model
+        if model is not None and (not isinstance(model, str) or not model.strip()):
+            return openai_error("model 必须是非空字符串", 400, "invalid_request_error", "invalid_request_error")
+
+        messages = payload.get("messages")
+        try:
+            prompt = build_prompt(messages if isinstance(messages, list) else [])
+        except SophteamError as e:
+            return openai_error(e.message, e.status_code, e.code, e.error_type)
+
+        stream = bool(payload.get("stream"))
+        stream_options = payload.get("stream_options") if isinstance(payload.get("stream_options"), dict) else {}
+        include_usage = bool(stream_options.get("include_usage"))
+
+        request_started = time.time()
+        try:
+            client = get_sophteam_client()
+            if not model:
+                # 请求未指定模型：优先用配置的 sophteam.default_model，否则用平台列表的第一个
+                models = await client.get_models()
+                model = str(models[0].get("display_name") or models[0]["id"]) if models else ""
+                if not model:
+                    return openai_error("sophteam 没有可用模型", 503, "no_models_available")
+            text, _display = await client.chat(model, prompt)
+        except SophteamError as e:
+            logger.error(f"sophteam chat failed (req {request_id}): {e.message}")
+            return openai_error(e.message, e.status_code, e.code, e.error_type)
+        except Exception as e:  # 防御：避免把内部异常泄漏给客户端
+            logger.exception(f"sophteam chat crashed (req {request_id}): {e}")
+            return openai_error(f"sophteam 处理失败: {type(e).__name__}", 502, "upstream_error")
+
+        logger.info(
+            f"sophteam chat done (req {request_id}): model={model}, "
+            f"{len(text)} chars in {time.time() - request_started:.1f}s"
+        )
+
+        completion_id = new_completion_id()
+        created = int(time.time())
+        usage = make_usage(prompt, text)
+        response_model = str(model)
+        if stream:
+            generator = iter_sse(
+                completion_id=completion_id,
+                model=response_model,
+                text=text,
+                prompt=prompt,
+                created=created,
+                chunk_size=self.cfg.sophteam.stream_chunk_size,
+                chunk_delay=self.cfg.sophteam.stream_chunk_delay,
+                include_usage=include_usage,
+            )
+            return StreamingResponse(
+                generator,
+                media_type="text/event-stream",
+                headers={
+                    "Cache-Control": "no-cache",
+                    "Connection": "keep-alive",
+                    "X-Accel-Buffering": "no",
+                },
+            )
+        return JSONResponse(make_completion(completion_id, response_model, text, created, usage))
+
 
 # 创建转发器，传入自定义转发路径
 forwarder = ChatForwarder(cfg_obj)
@@ -566,8 +684,14 @@ async def list_models(request: Request):
     client_ip = forwarder.get_client_ip(request)
     forwarder.validate_request_ip(client_ip)
 
-    # 获取模型列表，总是使用匿名token
-    models = await fetch_models()
+    if cfg_obj.sophteam.enabled:
+        try:
+            models = await get_sophteam_client().openai_models()
+        except SophteamError as e:
+            return openai_error(e.message, e.status_code, e.code, e.error_type)
+    else:
+        # 原 sophnet 模式：总是使用匿名 token
+        models = await fetch_models()
 
     # 返回JSON响应
     return JSONResponse(content=models)

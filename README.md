@@ -1,7 +1,7 @@
 # Free SophNet API 代理 
 >  如果觉得该项目有用，欢迎star & fork⭐！
 
-最新更新：原方法已失效 项目待维护
+最新更新（2026-12-31）：原 sophnet 匿名 token 方法已失效。已新增 **Sophteam 模式** —— 通过 sophteam 内置消息接口驱动账号下的 agent，以 OpenAI 兼容接口使用只能在 sophteam 内部消费的额度（拉新/活动额度）。详见下文 [Sophteam 模式（新）](#sophteam-模式新)。
 
 > **声明：**  
 > 仅供网络安全学习交流使用
@@ -23,6 +23,100 @@
 - 支持 HTTP 代理
 - 健康检查
 - 支持获取模型列表
+- **Sophteam 模式（新）**：复用已登录的 sophteam 会话，在 sophteam 内部完成对话，支持 13 个模型与 SSE 流式输出
+
+## Sophteam 模式（新）
+
+### 为什么需要它
+
+sophteam（`https://sophteam.sophnet.com`，登录后即截图中的团队协作界面）调整了额度规则：通过拉新/活动获得的额度**只能用于 sophteam 内部**，不能再通过 sophnet API 使用。
+本模式把 sophteam 内置的「消息 → agent 回复」链路包装成 OpenAI 的 `/v1/chat/completions`，从而让这些额度继续以标准 API 的方式被使用。
+
+### 工作方式
+
+1. 代理使用你在 `config.yml` 中填写的 sophteam 登录会话（`token` / `refresh_token`）。
+2. 读取 `GET /api/digital-employee/models` 获取可用模型（数量与名称以平台实时返回为准，如巅峰/卓越/专业/高效档位、Qwen4-Max-Preview、Qwen3.8-Max、DeepSeek-V4-Pro、Kimi-K3.1-Pro 等）。
+3. 自动查找一个名为 `API Proxy` 的专用 agent；找不到时会自动创建一个（只创建一次，之后复用）。
+4. 每次请求：切换该 agent 到请求的模型 → 把 OpenAI 的 `messages` 打包成一条消息发到它的私聊 → 通过实时事件（WebSocket）等待该 agent 的回复 → 包装成 OpenAI 的响应返回。
+5. `stream: true` 时输出标准 OpenAI SSE（`chat.completion.chunk` + `data: [DONE]`）。
+
+> **频道模型（可选）**：`/v1/models` 里还会列出你账号下「与单个 agent 的私聊频道」，id 是频道 id（`ch_...`，`owned_by` 为 `sophteam-channel`）。
+> 请求时把 `model` 填成频道 id，代理会直接和该私聊里的 agent 对话（用 agent 自己的模型与人格，**不切换模型**），等价于网页上在该私聊中发消息。
+
+### 快速配置
+
+1. 在浏览器登录 `https://sophteam.sophnet.com`，打开 DevTools → Console，取出会话：
+
+   ```js
+   JSON.parse(localStorage.getItem('sophteam.sophnet.session.v1'))
+   // → { token: "eyJhbGciOi...", refreshToken: "..." }
+   ```
+
+2. 复制示例配置并填入会话，开启 sophteam：
+
+   ```bash
+   cp config.yml.example config.yml
+   ```
+
+   ```yaml
+   workers: 1            # 建议单 worker：专用 agent 的请求在进程内串行
+   sophteam:
+     enabled: true
+     token: "eyJhbGciOi..."        # 上面取到的 token
+     refresh_token: "..."           # 可选，用于自动刷新 token
+     server_id: "srv_sophteam"      # 个人空间（默认）
+     org_id: "srv_sophteam"
+     agent_id: ""                   # 可选；留空自动查找/创建名为 API Proxy 的 agent
+     model_aliases: {}              # 可选：{"gpt-4o": "Qwen4-Max"}
+   ```
+
+3. 启动服务（与原来一致）：
+
+   ```bash
+   uv sync
+   uv run soph_forward        # 或 docker compose up -d
+   ```
+
+### 请求示例
+
+```bash
+# 查看模型列表（返回的 id 为模型显示名，如 Qwen4-Max-Preview、DeepSeek-V4-Pro；填 sophteam_model_id 也可以）
+curl http://localhost:8000/v1/models
+
+# 也可以直接和频道里的 agent 对话（model = ch_...）
+curl -X POST http://localhost:8000/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{"model": "ch_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx", "messages": [{"role": "user", "content": "你好"}]}'
+
+# 非流式
+curl -X POST http://localhost:8000/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -H "Authorization: Bearer sk-2jc7k79eca#" \
+  -d '{
+    "model": "Qwen4-Max",
+    "messages": [
+      {"role": "system", "content": "你是一个简洁的助手。"},
+      {"role": "user", "content": "用一句话介绍杭州西湖。"}
+    ]
+  }'
+
+# 流式
+curl -N -X POST http://localhost:8000/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -H "Authorization: Bearer sk-2jc7k79eca#" \
+  -d '{"model": "DeepSeek-V4-Pro", "stream": true, "messages": [{"role": "user", "content": "你好"}]}'
+```
+
+### 行为与限制
+
+- **对话上下文**：OpenAI `messages` 中的 `system` 指令、历史对话会被打包进同一条 sophteam 消息，因此多轮请求是无状态的（服务端不保存上下文），与原模式一致。
+- **模型切换**：通过 `PATCH .../agents/{agent_id}/profile` 切换专用 agent 的模型。不同模型共享同一个 agent，所以**同一时间只处理一个请求**（进程内排队）。如需并行可配置多个 worker 进程（每个进程有独立锁，但会共用同一 agent）。
+- **模型名变化**：sophteam 的模型显示名会随平台调整（例如 `Qwen4-Max` → `Qwen4-Max-Preview`）。除精确匹配（id / 显示名 / `sophteam/` 前缀）外，还支持唯一的宽松前缀匹配；也可以在 `model_aliases` 里写死映射。
+- **流式是模拟的**：sophteam 上游是一次性返回完整回复，代理拿到完整文本后按 `stream_chunk_size` 切块推送，因此首 token 延迟 = 完整回复耗时，但客户端兼容 OpenAI SSE。
+- **不支持**：图片输入（会忽略并提示）、OpenAI Function Calling / `tools`（会被忽略，模型只输出文本）、`temperature`/`top_p`/`stop`/`max_tokens` 等采样参数（sophteam 上游不接受）。
+- **token 刷新**：配置了 `refresh_token` 时，access token 过期前会自动调用 `POST /api/sys/login/refresh` 刷新（内存中更新，不写回 config.yml）。若刷新失败请重新从浏览器获取会话。
+- **专用 agent**：首次启用会自动创建一个名为 `API Proxy` 的 agent。它只用于代理，不建议在 sophteam 网页里删除或改它的模型；也可以在 `agent_id` 指定其它 agent。
+- **排障**：若上游返回 `model_request_invalid`（`The model rejected this request`），说明 sophteam 的模型网关拒绝了该次 run，通常是账号额度/试用次数用尽或模型暂时不可用；请到 sophteam 页面确认余额与模型状态（代理会把上游的 error code/message 原样放在 OpenAI 风格错误里）。
 
 ## 快速开始
 ### 小白向快速启动脚本

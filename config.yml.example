@@ -68,3 +68,30 @@ force_close: true                   # 是否强制关闭连接，当代理是轮
 
 # 进程与性能配置
 workers: null                        # 工作进程数，null表示使用CPU核心数
+
+# ===================== Sophteam 模式（新，2026-12） =====================
+# 背景：sophteam 拉新/活动获得的额度现在只能在 sophteam 内部使用（不能和 sophnet API 共用）。
+# enabled: true 后，/v1/chat/completions 不再转发到 sophnet.com，而是通过 sophteam
+# 内部消息接口驱动你账号下的一个专用 agent 完成对话（消耗 sophteam 额度）。
+#
+# token / refresh_token 的获取方式：
+#   登录 https://sophteam.sophnet.com 后打开浏览器 DevTools > Console，执行：
+#     JSON.parse(localStorage.getItem('sophteam.sophnet.session.v1'))
+#   把返回的 token 和 refreshToken 填到下面（只填 token 也能用，但过期后需要手动更新）。
+#
+# 注意：enabled=true 时上面的 api_host / forward_chat_path / api_keys 不再起作用。
+sophteam:
+  enabled: false                     # 改为 true 启用
+  api_host: "https://sophteam.sophnet.com"
+  token: ""                          # 必填：access token
+  refresh_token: ""                  # 可选：用于 token 过期后自动刷新
+  server_id: "srv_sophteam"          # 个人空间默认 srv_sophteam
+  org_id: "srv_sophteam"             # 个人组织默认 srv_sophteam
+  agent_id: ""                       # 可选：指定代理专用 agent；留空自动查找/创建
+  proxy_agent_name: "API Proxy"      # 自动查找/创建的专用 agent 名称
+  auto_create_agent: true            # 找不到专用 agent 时是否自动创建
+  request_timeout: 300               # 等待 agent 回复的最长时间（秒）
+  stream_chunk_size: 16              # 流式输出每块字符数（上游是非流式，这里模拟流式）
+  stream_chunk_delay: 0.0            # 每个流式块之间的间隔（秒）
+  model_aliases: {}                  # 可选：{"gpt-4o": "Qwen4-Max"} 请求模型别名
+  default_model: null                # 可选：请求未传 model 时使用；null 表示用平台列表第一个
